@@ -261,13 +261,41 @@ export function SettingsApp() {
           <label className="inline-flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
-              checked={config.deduplicateHistoryOnAutoWatch}
+              checked={config.stripOverlappingLinesOnAutoWatch}
               onChange={(e) =>
-                void applyConfig({ deduplicateHistoryOnAutoWatch: e.target.checked })
+                void applyConfig({ stripOverlappingLinesOnAutoWatch: e.target.checked })
               }
               className="accent-sky-500"
             />
-            <span>Chặn hiển thị lại đoạn cũ khi Auto-Watch</span>
+            <span>Cắt bỏ dòng cũ bị chồng chéo khi Auto-Watch</span>
+          </label>
+
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.clearOverlayOnEmpty}
+              onChange={(e) =>
+                void applyConfig({ clearOverlayOnEmpty: e.target.checked })
+              }
+              className="accent-sky-500"
+            />
+            <span>Để trống khung khi vùng thoại trống</span>
+          </label>
+
+          <label className="inline-flex items-center gap-2">
+            <span className="text-slate-300">Cache so sánh gần đây:</span>
+            <input
+              type="range"
+              min={3}
+              max={50}
+              step={1}
+              value={config.recentOverlapWindowSize}
+              onChange={(e) =>
+                void applyConfig({ recentOverlapWindowSize: Number(e.target.value) })
+              }
+              className="accent-sky-500"
+            />
+            <span className="font-mono w-14">{config.recentOverlapWindowSize} câu</span>
           </label>
 
           <label className="inline-flex items-center gap-2">

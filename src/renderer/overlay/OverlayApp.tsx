@@ -169,11 +169,7 @@ export function OverlayApp() {
     }
 
     if (status === 'EmptyText') {
-      return (
-        <p className="text-xs text-amber-300/90">
-          Không phát hiện chữ trong vùng đã chọn.
-        </p>
-      );
+      return null;
     }
 
     if (status === 'Translating') {
@@ -212,6 +208,10 @@ export function OverlayApp() {
           Chưa chọn vùng thoại. Mở Settings hoặc bấm phím tắt chọn vùng để bắt đầu.
         </p>
       );
+    }
+
+    if (historyEntries.length > 0 && isTranslationEnabled) {
+      return null;
     }
 
     return (
@@ -345,6 +345,11 @@ export function OverlayApp() {
                 </>
               )}
             </span>
+            {status === 'EmptyText' && (
+              <span className="px-1.5 py-0.5 rounded bg-slate-500/25 text-slate-300">
+                TRỐNG
+              </span>
+            )}
             {historyEntries.length > 0 && !isHistoryVisible && (
               <span className="text-white/50">+{historyEntries.length} cũ</span>
             )}

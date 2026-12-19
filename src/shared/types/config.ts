@@ -47,7 +47,9 @@ export interface AppConfig {
   routingMode: RoutingMode;
   autoWatchEnabled: boolean;
   autoWatchIntervalMs: number;
-  deduplicateHistoryOnAutoWatch: boolean;
+  stripOverlappingLinesOnAutoWatch: boolean;
+  recentOverlapWindowSize: number;
+  clearOverlayOnEmpty: boolean;
   persistCache: boolean;
   maxHistoryItems: number;
   azureRegion: string;
@@ -63,7 +65,9 @@ export interface AppConfigUpdate {
   routingMode?: RoutingMode;
   autoWatchEnabled?: boolean;
   autoWatchIntervalMs?: number;
-  deduplicateHistoryOnAutoWatch?: boolean;
+  stripOverlappingLinesOnAutoWatch?: boolean;
+  recentOverlapWindowSize?: number;
+  clearOverlayOnEmpty?: boolean;
   persistCache?: boolean;
   maxHistoryItems?: number;
   azureRegion?: string;
@@ -103,7 +107,9 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   routingMode: 'round-robin',
   autoWatchEnabled: true,
   autoWatchIntervalMs: 700,
-  deduplicateHistoryOnAutoWatch: true,
+  stripOverlappingLinesOnAutoWatch: true,
+  recentOverlapWindowSize: 12,
+  clearOverlayOnEmpty: true,
   persistCache: true,
   maxHistoryItems: 60,
   azureRegion: 'eastasia',

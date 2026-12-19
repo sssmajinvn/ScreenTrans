@@ -18,7 +18,7 @@ vi.mock('electron', () => ({
   }
 }));
 
-describe('PipelineOrchestrator Auto-Watch old segment blocking', () => {
+describe('PipelineOrchestrator Auto-Watch overlap stripping & revisit behavior', () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -27,14 +27,16 @@ describe('PipelineOrchestrator Auto-Watch old segment blocking', () => {
     }
   });
 
-  async function createHarness(ocrSequence: string[], deduplicateHistoryOnAutoWatch = true) {
+  async function createHarness(ocrFrames: string[][]) {
     const dir = mkdtempSync(join(tmpdir(), 'gamelens-autowatch-'));
     tempDirs.push(dir);
 
     const configStore = new ConfigStore(dir);
     await configStore.update({
       autoWatchEnabled: false,
-      deduplicateHistoryOnAutoWatch,
+      stripOverlappingLinesOnAutoWatch: true,
+      recentOverlapWindowSize: 12,
+      clearOverlayOnEmpty: true,
       routingMode: 'google-only'
     });
     await configStore.setRoi({
@@ -44,7 +46,7 @@ describe('PipelineOrchestrator Auto-Watch old segment blocking', () => {
       pixelBounds: { x: 0, y: 0, width: 200, height: 80 }
     });
 
-    let ocrIndex = 0;
+    let frameIdx = 0;
     let translateCalls = 0;
 
     const googleProvider: ITranslatorProvider = {
@@ -88,13 +90,15 @@ describe('PipelineOrchestrator Auto-Watch old segment blocking', () => {
       ocrClient: {
         getInstalledLanguages: async () => ['en-US'],
         recognize: async () => {
-          const text = ocrSequence[Math.min(ocrIndex, ocrSequence.length - 1)] ?? '';
-          ocrIndex++;
+          const lines = ocrFrames[Math.min(frameIdx, ocrFrames.length - 1)] ?? [];
+          frameIdx++;
           return {
-            blocks: text
-              ? [{ text, bbox: { x: 0, y: 0, width: 50, height: 20 }, confidence: null }]
-              : [],
-            fullText: text,
+            blocks: lines.map((line, i) => ({
+              text: line,
+              bbox: { x: 0, y: i * 20, width: 100, height: 18 },
+              confidence: null
+            })),
+            fullText: lines.join('\n'),
             languageTag: 'en-US',
             durationMs: 5
           };
@@ -120,40 +124,42 @@ describe('PipelineOrchestrator Auto-Watch old segment blocking', () => {
     };
   }
 
-  it('blocks re-displaying current or history segments after EmptyText flicker or scene revisit during Auto-Watch', async () => {
+  it('strips overlapping lines in scrolling chat, clears on empty, and re-displays when jumping back to an earlier line', async () => {
     const { orchestrator, getTranslateCalls } = await createHarness([
-      'First dialogue line.',
-      '',
-      'First dialogue line.', // After EmptyText flicker -> must stay blocked
-      'Second dialogue line.', // New dialogue -> pushes First to history
-      'First dialogue line.' // Old line in history -> must stay blocked on Auto-Watch
+      ['Line 1: Welcome!', 'Line 2: Enter the gate.'],
+      ['Line 2: Enter the gate.', 'Line 3: Watch out!'], // Overlapping Line 2 must be stripped
+      [], // Empty frame -> archives currentEntry & leaves box blank
+      ['Line 4: Boss appeared!'], // New text
+      ['Line 3: Watch out!'] // Jump back to earlier line -> allowed from cache!
     ]);
 
     await orchestrator.triggerCapture({ force: false, isAutoWatch: true });
-    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('First dialogue line.');
+    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe(
+      'Line 1: Welcome! Line 2: Enter the gate.'
+    );
     expect(getTranslateCalls()).toBe(1);
 
+    // Frame 2: only Line 3 is translated and displayed (no overlap with Line 2)
+    await orchestrator.triggerCapture({ force: false, isAutoWatch: true });
+    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('Line 3: Watch out!');
+    expect(orchestrator.getOverlayState().historyEntries).toHaveLength(1);
+    expect(getTranslateCalls()).toBe(2);
+
+    // Frame 3: Empty frame -> pushes Line 3 to history and clears currentEntry
     await orchestrator.triggerCapture({ force: false, isAutoWatch: true });
     expect(orchestrator.getOverlayState().status).toBe('EmptyText');
+    expect(orchestrator.getOverlayState().currentEntry).toBeNull();
+    expect(orchestrator.getOverlayState().historyEntries).toHaveLength(2);
 
+    // Frame 4: New line
     await orchestrator.triggerCapture({ force: false, isAutoWatch: true });
-    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('First dialogue line.');
-    expect(orchestrator.getOverlayState().historyEntries).toHaveLength(0);
-    expect(getTranslateCalls()).toBe(1);
+    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('Line 4: Boss appeared!');
+    expect(getTranslateCalls()).toBe(3);
 
+    // Frame 5: Revisit Line 3 from Line 4 -> re-displays using Cache (no extra API call)
     await orchestrator.triggerCapture({ force: false, isAutoWatch: true });
-    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('Second dialogue line.');
-    expect(orchestrator.getOverlayState().historyEntries).toHaveLength(1);
-    expect(getTranslateCalls()).toBe(2);
-
-    // Returning to 'First dialogue line.' on Auto-Watch must NOT overwrite 'Second' or re-translate
-    await orchestrator.triggerCapture({ force: false, isAutoWatch: true });
-    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('Second dialogue line.');
-    expect(orchestrator.getOverlayState().historyEntries).toHaveLength(1);
-    expect(getTranslateCalls()).toBe(2);
-
-    // Explicit manual trigger (Alt+Q) still allows re-translating on demand
-    await orchestrator.triggerCapture({ force: true, isAutoWatch: false });
-    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('First dialogue line.');
+    expect(orchestrator.getOverlayState().currentEntry?.sourceText).toBe('Line 3: Watch out!');
+    expect(orchestrator.getOverlayState().currentEntry?.sourceTag).toBe('CACHE');
+    expect(getTranslateCalls()).toBe(3);
   });
 });

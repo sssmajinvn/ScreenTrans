@@ -9,21 +9,50 @@ const STRIP_PUNCTUATION_REGEX = /[\s.,!?;:'"“”‘’\-–—…()[\]{}<>/\\|
  * against previously translated text to prevent duplicate API calls.
  */
 export class TextNormalizer {
-  normalizeBlocks(blocks: OcrBlock[]): string {
-    const rawLines = blocks
-      .map((b) => this.cleanLine(b.text))
-      .filter((line) => line.length > 0);
-
-    return this.joinLines(rawLines);
-  }
-
-  normalizeRawText(rawText: string): string {
-    const rawLines = rawText
+  extractLines(blocks: OcrBlock[], fallbackRawText = ''): string[] {
+    if (blocks.length > 0) {
+      return blocks
+        .map((b) => this.cleanLine(b.text))
+        .filter((line) => line.length > 0);
+    }
+    return fallbackRawText
       .split(/\r?\n/)
       .map((line) => this.cleanLine(line))
       .filter((line) => line.length > 0);
+  }
 
-    return this.joinLines(rawLines);
+  normalizeBlocks(blocks: OcrBlock[]): string {
+    return this.joinLines(this.extractLines(blocks));
+  }
+
+  normalizeRawText(rawText: string): string {
+    return this.joinLines(this.extractLines([], rawText));
+  }
+
+  joinLines(lines: string[]): string {
+    if (lines.length === 0) return '';
+
+    let result = lines[0] ?? '';
+    for (let i = 1; i < lines.length; i++) {
+      const next = lines[i] ?? '';
+      if (!next) continue;
+
+      const prevEndsWithHyphen = /[a-zA-Z]-$/.test(result);
+      const prevTail = result.slice(-1);
+      const nextHead = next.slice(0, 1);
+      const isCjkBoundary =
+        CJK_CHAR_REGEX.test(prevTail) && CJK_CHAR_REGEX.test(nextHead);
+
+      if (prevEndsWithHyphen) {
+        result = result.slice(0, -1) + next;
+      } else if (isCjkBoundary) {
+        result += next;
+      } else {
+        result += ' ' + next;
+      }
+    }
+
+    return result.trim();
   }
 
   areEquivalent(a: string, b: string): boolean {
@@ -73,32 +102,6 @@ export class TextNormalizer {
       .replace(CONTROL_CHARS_REGEX, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-  }
-
-  private joinLines(lines: string[]): string {
-    if (lines.length === 0) return '';
-
-    let result = lines[0] ?? '';
-    for (let i = 1; i < lines.length; i++) {
-      const next = lines[i] ?? '';
-      if (!next) continue;
-
-      const prevEndsWithHyphen = /[a-zA-Z]-$/.test(result);
-      const prevTail = result.slice(-1);
-      const nextHead = next.slice(0, 1);
-      const isCjkBoundary =
-        CJK_CHAR_REGEX.test(prevTail) && CJK_CHAR_REGEX.test(nextHead);
-
-      if (prevEndsWithHyphen) {
-        result = result.slice(0, -1) + next;
-      } else if (isCjkBoundary) {
-        result += next;
-      } else {
-        result += ' ' + next;
-      }
-    }
-
-    return result.trim();
   }
 
   private canonicalKey(text: string): string {

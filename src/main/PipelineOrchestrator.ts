@@ -4,6 +4,7 @@ import type { ImageDiffEngine } from '@core/capture/ImageDiffEngine';
 import type { ScreenCaptureService } from '@core/capture/ScreenCaptureService';
 import type { ConfigStore } from '@core/config/ConfigStore';
 import type { PersistentOcrClient } from '@core/ocr/PersistentOcrClient';
+import { SegmentDeduplicator } from '@core/ocr/SegmentDeduplicator';
 import type { TextNormalizer } from '@core/ocr/TextNormalizer';
 import type { LocalLlmServerManager } from '@core/translation/LocalLlmServerManager';
 import type { QuotaTracker } from '@core/translation/QuotaTracker';
@@ -40,11 +41,12 @@ export interface PipelineDeps {
 }
 
 /**
- * Central coordinator for Capture -> ImageDiff -> Persistent OCR -> TextClean ->
+ * Central coordinator for Capture -> ImageDiff -> Persistent OCR -> Overlap Stripping ->
  * TranslationRouter (with token streaming) -> Overlay IPC.
  */
 export class PipelineOrchestrator {
   private readonly deps: PipelineDeps;
+  private readonly segmentDeduplicator: SegmentDeduplicator;
 
   private runId = 0;
   private status: OverlayStatus = 'Idle';
@@ -55,8 +57,7 @@ export class PipelineOrchestrator {
 
   private currentEntry: TranslationEntry | null = null;
   private historyEntries: TranslationEntry[] = [];
-  private lastOcrText = '';
-  private activeStreamSourceText: string | null = null;
+  private activeStreamFullOcrText: string | null = null;
   private errorMessage: string | undefined = undefined;
 
   private activeTranslationAbort: AbortController | null = null;
@@ -67,6 +68,7 @@ export class PipelineOrchestrator {
 
   constructor(deps: PipelineDeps) {
     this.deps = deps;
+    this.segmentDeduplicator = new SegmentDeduplicator(deps.textNormalizer);
   }
 
   setFailedShortcuts(failed: string[]): void {
@@ -165,7 +167,7 @@ export class PipelineOrchestrator {
     await this.deps.configStore.setRoi(roi);
     this.deps.windowManager.closeRegionSelectors();
     this.deps.imageDiff.reset();
-    this.lastOcrText = '';
+    this.segmentDeduplicator.clear();
     this.status = 'Idle';
     this.errorMessage = undefined;
     this.emitOverlayState();
@@ -230,28 +232,8 @@ export class PipelineOrchestrator {
 
   clearHistory(): void {
     this.historyEntries = [];
+    this.segmentDeduplicator.clear();
     this.emitOverlayState();
-  }
-
-  private isSegmentBlockedOnAutoWatch(normalizedText: string, deduplicateHistory: boolean): boolean {
-    if (this.lastOcrText && this.deps.textNormalizer.isNearDuplicate(normalizedText, this.lastOcrText)) {
-      return true;
-    }
-    if (
-      this.currentEntry !== null &&
-      this.deps.textNormalizer.isNearDuplicate(normalizedText, this.currentEntry.sourceText)
-    ) {
-      return true;
-    }
-    if (
-      deduplicateHistory &&
-      this.historyEntries.some((entry) =>
-        this.deps.textNormalizer.isNearDuplicate(normalizedText, entry.sourceText)
-      )
-    ) {
-      return true;
-    }
-    return false;
   }
 
   async saveOverlayBounds(bounds: Rect): Promise<void> {
@@ -294,7 +276,7 @@ export class PipelineOrchestrator {
       prev.ocrLanguage !== updated.ocrLanguage
     ) {
       this.deps.imageDiff.reset();
-      this.lastOcrText = '';
+      this.segmentDeduplicator.clear();
     }
 
     this.emitOverlayState();
@@ -386,7 +368,10 @@ export class PipelineOrchestrator {
     const pipelineStart = performance.now();
     this.isProcessingCapture = true;
 
-    let normalizedText = '';
+    let ocrLines: string[] = [];
+    let fullOcrText = '';
+    let textToTranslate = '';
+
     try {
       const frame = await this.deps.captureService.captureRegion(config.roi);
       const diff = this.deps.imageDiff.evaluate(frame);
@@ -395,13 +380,16 @@ export class PipelineOrchestrator {
       }
 
       const ocrResult = await this.deps.ocrClient.recognize(frame, config.ocrLanguage);
-      normalizedText =
-        ocrResult.blocks.length > 0
-          ? this.deps.textNormalizer.normalizeBlocks(ocrResult.blocks)
-          : this.deps.textNormalizer.normalizeRawText(ocrResult.fullText);
+      ocrLines = this.deps.textNormalizer.extractLines(ocrResult.blocks, ocrResult.fullText);
+      fullOcrText = this.deps.textNormalizer.joinLines(ocrLines);
 
-      if (!normalizedText) {
-        if (!isAutoWatch || this.status !== 'EmptyText') {
+      if (!fullOcrText || ocrLines.length === 0) {
+        this.segmentDeduplicator.onEmptyFrame();
+        if (config.clearOverlayOnEmpty && this.currentEntry !== null && !this.currentEntry.isStreaming) {
+          this.archiveCurrentEntryToHistory(config.maxHistoryItems);
+          this.currentEntry = null;
+        }
+        if (!isAutoWatch || this.status !== 'EmptyText' || config.clearOverlayOnEmpty) {
           this.status = 'EmptyText';
           this.errorMessage = undefined;
           this.emitOverlayState();
@@ -409,23 +397,49 @@ export class PipelineOrchestrator {
         return;
       }
 
-      // If Auto-Watch sees the same text currently being streamed, do NOT abort the active stream
+      // If Auto-Watch sees the same frame currently being streamed, do NOT abort the active stream
       if (
         !force &&
-        this.activeStreamSourceText !== null &&
-        this.deps.textNormalizer.isNearDuplicate(normalizedText, this.activeStreamSourceText)
+        this.activeStreamFullOcrText !== null &&
+        this.deps.textNormalizer.isNearDuplicate(fullOcrText, this.activeStreamFullOcrText)
       ) {
         return;
       }
 
-      if (!force && this.isSegmentBlockedOnAutoWatch(normalizedText, config.deduplicateHistoryOnAutoWatch)) {
-        this.lastOcrText = normalizedText;
-        if (this.status !== 'Idle') {
+      if (!force) {
+        const decision = this.segmentDeduplicator.evaluateAutoWatch(
+          ocrLines,
+          this.currentEntry?.sourceText ?? null,
+          {
+            stripOverlappingLines: config.stripOverlappingLinesOnAutoWatch,
+            recentOverlapWindowSize: config.recentOverlapWindowSize
+          }
+        );
+
+        if (decision.action === 'skip') {
+          if (this.status !== 'Idle') {
+            this.status = 'Idle';
+            this.errorMessage = undefined;
+            this.emitOverlayState();
+          }
+          return;
+        }
+
+        if (decision.action === 'clear') {
+          this.segmentDeduplicator.onEmptyFrame();
+          if (config.clearOverlayOnEmpty && this.currentEntry !== null && !this.currentEntry.isStreaming) {
+            this.archiveCurrentEntryToHistory(config.maxHistoryItems);
+            this.currentEntry = null;
+          }
           this.status = 'Idle';
           this.errorMessage = undefined;
           this.emitOverlayState();
+          return;
         }
-        return;
+
+        textToTranslate = decision.textToTranslate;
+      } else {
+        textToTranslate = fullOcrText;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -443,18 +457,14 @@ export class PipelineOrchestrator {
     const controller = new AbortController();
     this.activeTranslationAbort = controller;
     const currentRunId = ++this.runId;
-    this.activeStreamSourceText = normalizedText;
+    this.activeStreamFullOcrText = fullOcrText;
 
     const isSameAsCurrent =
       this.currentEntry !== null &&
-      this.deps.textNormalizer.areEquivalent(normalizedText, this.currentEntry.sourceText);
+      this.deps.textNormalizer.areEquivalent(textToTranslate, this.currentEntry.sourceText);
 
-    // Push previous completed dialogue into history ONLY when new text replaces it
     if (!isSameAsCurrent && this.currentEntry !== null && !this.currentEntry.isStreaming) {
-      this.historyEntries.push(this.currentEntry);
-      if (this.historyEntries.length > config.maxHistoryItems) {
-        this.historyEntries = this.historyEntries.slice(-config.maxHistoryItems);
-      }
+      this.archiveCurrentEntryToHistory(config.maxHistoryItems);
     }
 
     const streamingEntryId = randomUUID();
@@ -466,7 +476,7 @@ export class PipelineOrchestrator {
     if (usesStreamingProvider) {
       this.currentEntry = {
         id: streamingEntryId,
-        sourceText: normalizedText,
+        sourceText: textToTranslate,
         translatedText: '',
         sourceTag: 'LOCAL',
         latencyMs: 0,
@@ -503,7 +513,7 @@ export class PipelineOrchestrator {
     try {
       const translation = await this.deps.router.translate(
         {
-          text: normalizedText,
+          text: textToTranslate,
           sourceLang: config.sourceLang,
           targetLang: config.targetLang,
           signal: controller.signal
@@ -541,11 +551,15 @@ export class PipelineOrchestrator {
       if (controller.signal.aborted || currentRunId !== this.runId) return;
 
       const totalLatencyMs = Math.round(performance.now() - pipelineStart);
-      this.lastOcrText = normalizedText;
+      this.segmentDeduplicator.recordDisplayed(
+        ocrLines,
+        fullOcrText,
+        config.recentOverlapWindowSize
+      );
 
       this.currentEntry = {
         id: streamingEntryId,
-        sourceText: normalizedText,
+        sourceText: textToTranslate,
         translatedText: translation.translatedText,
         sourceTag: translation.provider,
         latencyMs: totalLatencyMs,
@@ -576,7 +590,7 @@ export class PipelineOrchestrator {
     } finally {
       if (this.activeTranslationAbort === controller) {
         this.activeTranslationAbort = null;
-        this.activeStreamSourceText = null;
+        this.activeStreamFullOcrText = null;
       }
     }
   }
@@ -586,12 +600,31 @@ export class PipelineOrchestrator {
     this.abortInFlightTranslation();
   }
 
+  private archiveCurrentEntryToHistory(maxHistoryItems: number): void {
+    if (!this.currentEntry || this.currentEntry.isStreaming) return;
+    const lastHistory = this.historyEntries[this.historyEntries.length - 1];
+    if (
+      lastHistory &&
+      this.deps.textNormalizer.areEquivalent(lastHistory.sourceText, this.currentEntry.sourceText)
+    ) {
+      return;
+    }
+    this.historyEntries.push(this.currentEntry);
+    if (this.historyEntries.length > maxHistoryItems) {
+      this.historyEntries = this.historyEntries.slice(-maxHistoryItems);
+    }
+  }
+
   private abortInFlightTranslation(): void {
     if (this.activeTranslationAbort) {
       this.activeTranslationAbort.abort();
       this.activeTranslationAbort = null;
     }
-    this.activeStreamSourceText = null;
+    this.activeStreamSourceTextReset();
+  }
+
+  private activeStreamSourceTextReset(): void {
+    this.activeStreamFullOcrText = null;
   }
 
   private scheduleNextAutoWatch(): void {
