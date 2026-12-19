@@ -1,0 +1,621 @@
+import { randomUUID } from 'node:crypto';
+import { screen } from 'electron';
+import type { ImageDiffEngine } from '@core/capture/ImageDiffEngine';
+import type { ScreenCaptureService } from '@core/capture/ScreenCaptureService';
+import type { ConfigStore } from '@core/config/ConfigStore';
+import type { PersistentOcrClient } from '@core/ocr/PersistentOcrClient';
+import type { TextNormalizer } from '@core/ocr/TextNormalizer';
+import type { LocalLlmServerManager } from '@core/translation/LocalLlmServerManager';
+import type { QuotaTracker } from '@core/translation/QuotaTracker';
+import type { TranslationRouter } from '@core/translation/TranslationRouter';
+import type {
+  AppConfig,
+  AppConfigUpdate,
+  ProviderTestResult,
+  SettingsSnapshot
+} from '@shared/types/config';
+import type { Rect, RegionRect, SelectorCommitPayload } from '@shared/types/geometry';
+import type {
+  OverlayStatePayload,
+  OverlayStatus,
+  TranslationEntry
+} from '@shared/types/overlay';
+import type { ProviderId } from '@shared/types/translation';
+import type { SecretStore } from './SecretStore';
+import type { WindowManager } from './WindowManager';
+
+export interface PipelineDeps {
+  configStore: ConfigStore;
+  secretStore: SecretStore;
+  captureService: ScreenCaptureService;
+  imageDiff: ImageDiffEngine;
+  ocrClient: PersistentOcrClient;
+  textNormalizer: TextNormalizer;
+  router: TranslationRouter;
+  quotaTracker: QuotaTracker;
+  localLlmServer: LocalLlmServerManager;
+  windowManager: WindowManager;
+  onConfigShortcutsChanged?: (config: AppConfig) => string[];
+  onStateSummaryChanged?: () => void;
+}
+
+/**
+ * Central coordinator for Capture -> ImageDiff -> Persistent OCR -> TextClean ->
+ * TranslationRouter (with token streaming) -> Overlay IPC.
+ */
+export class PipelineOrchestrator {
+  private readonly deps: PipelineDeps;
+
+  private runId = 0;
+  private status: OverlayStatus = 'Idle';
+  private isTranslationEnabled = true;
+  private isOverlayVisible = true;
+  private isHistoryVisible = false;
+  private isLocked = true;
+
+  private currentEntry: TranslationEntry | null = null;
+  private historyEntries: TranslationEntry[] = [];
+  private lastOcrText = '';
+  private activeStreamSourceText: string | null = null;
+  private errorMessage: string | undefined = undefined;
+
+  private activeTranslationAbort: AbortController | null = null;
+  private isProcessingCapture = false;
+  private autoWatchTimer: NodeJS.Timeout | null = null;
+  private cachedLanguages: string[] = [];
+  private failedShortcuts: string[] = [];
+
+  constructor(deps: PipelineDeps) {
+    this.deps = deps;
+  }
+
+  setFailedShortcuts(failed: string[]): void {
+    this.failedShortcuts = [...failed];
+  }
+
+  async init(): Promise<void> {
+    try {
+      this.cachedLanguages = await this.deps.ocrClient.getInstalledLanguages();
+    } catch (err) {
+      console.warn('[PipelineOrchestrator] OCR language probe failed on startup:', err);
+      this.cachedLanguages = [];
+    }
+
+    const cfg = this.deps.configStore.get();
+    if (
+      cfg.localLlm.enabled &&
+      (cfg.routingMode === 'local-only' || cfg.routingMode === 'local-with-cloud-fallback') &&
+      this.deps.localLlmServer.isConfigured()
+    ) {
+      void this.deps.localLlmServer.start().catch((err) => {
+        console.warn('[PipelineOrchestrator] Local LLM warm start failed:', err);
+      });
+    }
+
+    this.scheduleNextAutoWatch();
+    this.emitOverlayState();
+  }
+
+  getOverlayState(): OverlayStatePayload {
+    const config = this.deps.configStore.get();
+    return {
+      runId: this.runId,
+      status: this.status,
+      isTranslationEnabled: this.isTranslationEnabled,
+      isOverlayVisible: this.isOverlayVisible,
+      isHistoryVisible: this.isHistoryVisible,
+      isLocked: this.isLocked,
+      hasRegion: config.roi !== null,
+      autoWatchEnabled: config.autoWatchEnabled,
+      currentEntry: this.currentEntry,
+      historyEntries: [...this.historyEntries],
+      style: { ...config.overlayStyle },
+      errorMessage: this.errorMessage,
+      timestamp: Date.now()
+    };
+  }
+
+  getSettingsSnapshot(): SettingsSnapshot {
+    return {
+      config: this.deps.configStore.get(),
+      hasAzureKey: this.deps.secretStore.hasAzureKey(),
+      quota: this.deps.quotaTracker.getStats(),
+      installedOcrLanguages: [...this.cachedLanguages],
+      providerHealth: this.deps.router.getHealth(),
+      localLlmState: this.deps.localLlmServer.getState(),
+      failedShortcuts: [...this.failedShortcuts]
+    };
+  }
+
+  emitSettingsSnapshot(): void {
+    this.deps.windowManager.sendSettingsSnapshot(this.getSettingsSnapshot());
+  }
+
+  startRegionSelection(): void {
+    this.abortInFlightTranslation();
+    this.status = 'Selecting';
+    this.errorMessage = undefined;
+    this.emitOverlayState();
+    this.deps.windowManager.openRegionSelectors(this.deps.configStore.get().roi);
+  }
+
+  async commitRegionSelection(payload: SelectorCommitPayload): Promise<void> {
+    const displays = screen.getAllDisplays();
+    const display =
+      displays.find((d) => d.id === payload.displayId) ?? screen.getPrimaryDisplay();
+
+    const scale = display.scaleFactor;
+    const roi: RegionRect = {
+      displayId: display.id,
+      scaleFactor: scale,
+      dipBounds: {
+        x: Math.round(payload.dipBounds.x),
+        y: Math.round(payload.dipBounds.y),
+        width: Math.round(payload.dipBounds.width),
+        height: Math.round(payload.dipBounds.height)
+      },
+      pixelBounds: {
+        x: Math.round(payload.dipBounds.x * scale),
+        y: Math.round(payload.dipBounds.y * scale),
+        width: Math.round(payload.dipBounds.width * scale),
+        height: Math.round(payload.dipBounds.height * scale)
+      }
+    };
+
+    await this.deps.configStore.setRoi(roi);
+    this.deps.windowManager.closeRegionSelectors();
+    this.deps.imageDiff.reset();
+    this.lastOcrText = '';
+    this.status = 'Idle';
+    this.errorMessage = undefined;
+    this.emitOverlayState();
+    this.emitSettingsSnapshot();
+
+    if (this.isTranslationEnabled) {
+      void this.triggerCapture({ force: true });
+    }
+  }
+
+  cancelRegionSelection(): void {
+    this.deps.windowManager.closeRegionSelectors();
+    if (this.status === 'Selecting') {
+      this.status = 'Idle';
+      this.emitOverlayState();
+    }
+  }
+
+  toggleTranslationEnabled(): void {
+    this.isTranslationEnabled = !this.isTranslationEnabled;
+    if (!this.isTranslationEnabled) {
+      this.abortInFlightTranslation();
+      this.clearAutoWatchTimer();
+      if (this.status === 'Translating') {
+        this.status = 'Idle';
+      }
+    } else {
+      this.deps.imageDiff.reset();
+      this.scheduleNextAutoWatch();
+      if (this.deps.configStore.get().roi) {
+        void this.triggerCapture({ force: true });
+      }
+    }
+    this.emitOverlayState();
+    this.deps.onStateSummaryChanged?.();
+  }
+
+  toggleOverlayVisibility(): void {
+    this.isOverlayVisible = !this.isOverlayVisible;
+    this.deps.windowManager.setOverlayVisible(this.isOverlayVisible);
+    this.emitOverlayState();
+    this.deps.onStateSummaryChanged?.();
+  }
+
+  toggleHistoryVisibility(): void {
+    this.isHistoryVisible = !this.isHistoryVisible;
+    if (!this.isHistoryVisible && this.isLocked) {
+      this.deps.windowManager.setOverlayMouseIgnore(true);
+    }
+    this.emitOverlayState();
+  }
+
+  toggleOverlayLock(): void {
+    this.isLocked = !this.isLocked;
+    this.deps.windowManager.setOverlayLocked(this.isLocked);
+    if (!this.isOverlayVisible) {
+      this.isOverlayVisible = true;
+      this.deps.windowManager.setOverlayVisible(true);
+    }
+    this.emitOverlayState();
+  }
+
+  clearHistory(): void {
+    this.historyEntries = [];
+    this.emitOverlayState();
+  }
+
+  private isSegmentBlockedOnAutoWatch(normalizedText: string, deduplicateHistory: boolean): boolean {
+    if (this.lastOcrText && this.deps.textNormalizer.isNearDuplicate(normalizedText, this.lastOcrText)) {
+      return true;
+    }
+    if (
+      this.currentEntry !== null &&
+      this.deps.textNormalizer.isNearDuplicate(normalizedText, this.currentEntry.sourceText)
+    ) {
+      return true;
+    }
+    if (
+      deduplicateHistory &&
+      this.historyEntries.some((entry) =>
+        this.deps.textNormalizer.isNearDuplicate(normalizedText, entry.sourceText)
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async saveOverlayBounds(bounds: Rect): Promise<void> {
+    const clamped = this.deps.windowManager.setOverlayBounds(bounds);
+    await this.deps.configStore.update({
+      overlayStyle: { bounds: clamped }
+    });
+    this.emitOverlayState();
+    this.emitSettingsSnapshot();
+  }
+
+  async updateConfig(patch: AppConfigUpdate): Promise<SettingsSnapshot> {
+    const prev = this.deps.configStore.get();
+    const updated = await this.deps.configStore.update(patch);
+
+    if (patch.overlayStyle?.bounds) {
+      this.deps.windowManager.setOverlayBounds(updated.overlayStyle.bounds);
+    }
+    if (patch.shortcuts && this.deps.onConfigShortcutsChanged) {
+      this.failedShortcuts = this.deps.onConfigShortcutsChanged(updated);
+    }
+    if (patch.localLlm) {
+      await this.deps.localLlmServer.updateConfig(updated.localLlm);
+    }
+    if (
+      patch.maxHistoryItems !== undefined &&
+      this.historyEntries.length > updated.maxHistoryItems
+    ) {
+      this.historyEntries = this.historyEntries.slice(-updated.maxHistoryItems);
+    }
+    if (
+      patch.autoWatchEnabled !== undefined ||
+      patch.autoWatchIntervalMs !== undefined
+    ) {
+      this.scheduleNextAutoWatch();
+    }
+    if (
+      prev.sourceLang !== updated.sourceLang ||
+      prev.targetLang !== updated.targetLang ||
+      prev.ocrLanguage !== updated.ocrLanguage
+    ) {
+      this.deps.imageDiff.reset();
+      this.lastOcrText = '';
+    }
+
+    this.emitOverlayState();
+    const snapshot = this.getSettingsSnapshot();
+    this.deps.windowManager.sendSettingsSnapshot(snapshot);
+    this.deps.onStateSummaryChanged?.();
+    return snapshot;
+  }
+
+  async startLocalLlm(): Promise<SettingsSnapshot> {
+    await this.deps.localLlmServer.start();
+    const snapshot = this.getSettingsSnapshot();
+    this.deps.windowManager.sendSettingsSnapshot(snapshot);
+    return snapshot;
+  }
+
+  async stopLocalLlm(): Promise<SettingsSnapshot> {
+    await this.deps.localLlmServer.stop();
+    const snapshot = this.getSettingsSnapshot();
+    this.deps.windowManager.sendSettingsSnapshot(snapshot);
+    return snapshot;
+  }
+
+  async testProvider(provider: ProviderId): Promise<ProviderTestResult> {
+    const start = performance.now();
+    const cfg = this.deps.configStore.get();
+    const controller = new AbortController();
+    const mode =
+      provider === 'google'
+        ? 'google-only'
+        : provider === 'azure'
+          ? 'azure-only'
+          : 'local-only';
+    try {
+      const result = await this.deps.router.translate(
+        {
+          text: 'Hello, hero! Ready for battle?',
+          sourceLang: 'en',
+          targetLang: cfg.targetLang || 'vi',
+          signal: controller.signal
+        },
+        mode
+      );
+      this.emitSettingsSnapshot();
+      return {
+        provider,
+        ok: true,
+        latencyMs: Math.round(performance.now() - start),
+        sampleOutput: result.translatedText
+      };
+    } catch (err) {
+      this.emitSettingsSnapshot();
+      return {
+        provider,
+        ok: false,
+        latencyMs: Math.round(performance.now() - start),
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  async triggerCapture(options: { force?: boolean; isAutoWatch?: boolean } = {}): Promise<void> {
+    const force = options.force ?? true;
+    const isAutoWatch = options.isAutoWatch ?? false;
+    const config = this.deps.configStore.get();
+
+    if (!this.isTranslationEnabled && isAutoWatch) {
+      return;
+    }
+    if (!this.isTranslationEnabled && !force) {
+      return;
+    }
+    if (!config.roi) {
+      if (!isAutoWatch) {
+        this.status = 'Error';
+        this.errorMessage =
+          'Chưa chọn vùng dịch. Nhấn ' + config.shortcuts.selectRegion + ' để chọn vùng.';
+        this.emitOverlayState();
+      }
+      return;
+    }
+    if (this.status === 'Selecting') {
+      return;
+    }
+    if (this.isProcessingCapture) {
+      return;
+    }
+
+    const pipelineStart = performance.now();
+    this.isProcessingCapture = true;
+
+    let normalizedText = '';
+    try {
+      const frame = await this.deps.captureService.captureRegion(config.roi);
+      const diff = this.deps.imageDiff.evaluate(frame);
+      if (!force && !diff.changed) {
+        return;
+      }
+
+      const ocrResult = await this.deps.ocrClient.recognize(frame, config.ocrLanguage);
+      normalizedText =
+        ocrResult.blocks.length > 0
+          ? this.deps.textNormalizer.normalizeBlocks(ocrResult.blocks)
+          : this.deps.textNormalizer.normalizeRawText(ocrResult.fullText);
+
+      if (!normalizedText) {
+        if (!isAutoWatch || this.status !== 'EmptyText') {
+          this.status = 'EmptyText';
+          this.errorMessage = undefined;
+          this.emitOverlayState();
+        }
+        return;
+      }
+
+      // If Auto-Watch sees the same text currently being streamed, do NOT abort the active stream
+      if (
+        !force &&
+        this.activeStreamSourceText !== null &&
+        this.deps.textNormalizer.isNearDuplicate(normalizedText, this.activeStreamSourceText)
+      ) {
+        return;
+      }
+
+      if (!force && this.isSegmentBlockedOnAutoWatch(normalizedText, config.deduplicateHistoryOnAutoWatch)) {
+        this.lastOcrText = normalizedText;
+        if (this.status !== 'Idle') {
+          this.status = 'Idle';
+          this.errorMessage = undefined;
+          this.emitOverlayState();
+        }
+        return;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('[PipelineOrchestrator] Capture/OCR error:', err);
+      this.status = 'Error';
+      this.errorMessage = message;
+      this.emitOverlayState();
+      return;
+    } finally {
+      this.isProcessingCapture = false;
+    }
+
+    // Genuine new dialogue (or manual force): cancel any older in-flight translation/stream
+    this.abortInFlightTranslation();
+    const controller = new AbortController();
+    this.activeTranslationAbort = controller;
+    const currentRunId = ++this.runId;
+    this.activeStreamSourceText = normalizedText;
+
+    const isSameAsCurrent =
+      this.currentEntry !== null &&
+      this.deps.textNormalizer.areEquivalent(normalizedText, this.currentEntry.sourceText);
+
+    // Push previous completed dialogue into history ONLY when new text replaces it
+    if (!isSameAsCurrent && this.currentEntry !== null && !this.currentEntry.isStreaming) {
+      this.historyEntries.push(this.currentEntry);
+      if (this.historyEntries.length > config.maxHistoryItems) {
+        this.historyEntries = this.historyEntries.slice(-config.maxHistoryItems);
+      }
+    }
+
+    const streamingEntryId = randomUUID();
+    const usesStreamingProvider =
+      config.localLlm.enableStreaming &&
+      (config.routingMode === 'local-only' ||
+        config.routingMode === 'local-with-cloud-fallback');
+
+    if (usesStreamingProvider) {
+      this.currentEntry = {
+        id: streamingEntryId,
+        sourceText: normalizedText,
+        translatedText: '',
+        sourceTag: 'LOCAL',
+        latencyMs: 0,
+        createdAt: Date.now(),
+        isStreaming: true
+      };
+    }
+
+    this.status = 'Translating';
+    this.errorMessage = undefined;
+    this.emitOverlayState();
+
+    let lastChunkEmitMs = 0;
+    let pendingFlushTimer: NodeJS.Timeout | null = null;
+    let latestPartial = '';
+
+    const emitChunkNow = (): void => {
+      if (controller.signal.aborted || currentRunId !== this.runId) return;
+      if (this.currentEntry && this.currentEntry.id === streamingEntryId) {
+        this.currentEntry = {
+          ...this.currentEntry,
+          translatedText: latestPartial
+        };
+      }
+      this.deps.windowManager.sendOverlayStreamChunk({
+        runId: currentRunId,
+        entryId: streamingEntryId,
+        fullTextSoFar: latestPartial,
+        latencyMs: Math.round(performance.now() - pipelineStart),
+        done: false
+      });
+    };
+
+    try {
+      const translation = await this.deps.router.translate(
+        {
+          text: normalizedText,
+          sourceLang: config.sourceLang,
+          targetLang: config.targetLang,
+          signal: controller.signal
+        },
+        config.routingMode,
+        (partialText, providerTag) => {
+          if (controller.signal.aborted || currentRunId !== this.runId) return;
+          if (this.currentEntry && this.currentEntry.id === streamingEntryId) {
+            this.currentEntry.sourceTag = providerTag;
+          }
+          latestPartial = partialText;
+          const now = performance.now();
+          if (now - lastChunkEmitMs >= 30) {
+            lastChunkEmitMs = now;
+            if (pendingFlushTimer) {
+              clearTimeout(pendingFlushTimer);
+              pendingFlushTimer = null;
+            }
+            emitChunkNow();
+          } else if (!pendingFlushTimer) {
+            pendingFlushTimer = setTimeout(() => {
+              pendingFlushTimer = null;
+              lastChunkEmitMs = performance.now();
+              emitChunkNow();
+            }, 30);
+          }
+        }
+      );
+
+      if (pendingFlushTimer) {
+        clearTimeout(pendingFlushTimer);
+        pendingFlushTimer = null;
+      }
+
+      if (controller.signal.aborted || currentRunId !== this.runId) return;
+
+      const totalLatencyMs = Math.round(performance.now() - pipelineStart);
+      this.lastOcrText = normalizedText;
+
+      this.currentEntry = {
+        id: streamingEntryId,
+        sourceText: normalizedText,
+        translatedText: translation.translatedText,
+        sourceTag: translation.provider,
+        latencyMs: totalLatencyMs,
+        createdAt: Date.now(),
+        isStreaming: false
+      };
+
+      this.status = 'Idle';
+      this.errorMessage = undefined;
+      this.emitOverlayState();
+      this.emitSettingsSnapshot();
+    } catch (err) {
+      if (pendingFlushTimer) {
+        clearTimeout(pendingFlushTimer);
+      }
+      if (controller.signal.aborted || currentRunId !== this.runId) {
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('[PipelineOrchestrator] Translation error:', err);
+      if (this.currentEntry?.id === streamingEntryId && this.currentEntry.isStreaming) {
+        this.currentEntry = null;
+      }
+      this.status = 'Error';
+      this.errorMessage = message;
+      this.emitOverlayState();
+      this.emitSettingsSnapshot();
+    } finally {
+      if (this.activeTranslationAbort === controller) {
+        this.activeTranslationAbort = null;
+        this.activeStreamSourceText = null;
+      }
+    }
+  }
+
+  dispose(): void {
+    this.clearAutoWatchTimer();
+    this.abortInFlightTranslation();
+  }
+
+  private abortInFlightTranslation(): void {
+    if (this.activeTranslationAbort) {
+      this.activeTranslationAbort.abort();
+      this.activeTranslationAbort = null;
+    }
+    this.activeStreamSourceText = null;
+  }
+
+  private scheduleNextAutoWatch(): void {
+    this.clearAutoWatchTimer();
+    const config = this.deps.configStore.get();
+    if (!config.autoWatchEnabled || !this.isTranslationEnabled) {
+      return;
+    }
+
+    this.autoWatchTimer = setTimeout(() => {
+      void this.triggerCapture({ force: false, isAutoWatch: true }).finally(() => {
+        this.scheduleNextAutoWatch();
+      });
+    }, config.autoWatchIntervalMs);
+  }
+
+  private clearAutoWatchTimer(): void {
+    if (this.autoWatchTimer) {
+      clearTimeout(this.autoWatchTimer);
+      this.autoWatchTimer = null;
+    }
+  }
+
+  private emitOverlayState(): void {
+    this.deps.windowManager.sendOverlayState(this.getOverlayState());
+  }
+}

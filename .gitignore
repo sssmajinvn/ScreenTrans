@@ -1,0 +1,14 @@
+node_modules/
+out/
+dist/
+dist-electron/
+release/
+resources/bin/
+workers/ocr-winrt/bin/
+workers/ocr-winrt/obj/
+.env
+.env.*
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,22 @@
+appId: com.gamelens.translator
+productName: GameLens Translator
+directories:
+  output: release
+files:
+  - out/**/*
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
