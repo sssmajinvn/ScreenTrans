@@ -3,7 +3,13 @@ import { join } from 'node:path';
 import { IPC_CHANNELS } from '@shared/ipc/channels';
 import type { SettingsSnapshot } from '@shared/types/config';
 import type { Rect, RegionRect, SelectorDisplayInit } from '@shared/types/geometry';
-import type { OverlayRole, OverlayStatePayload, OverlayStreamChunk } from '@shared/types/overlay';
+import type {
+  HistoryDockSide,
+  OverlayRole,
+  OverlayStatePayload,
+  OverlayStreamChunk
+} from '@shared/types/overlay';
+import { computeDockedHistoryBounds } from '@shared/utils/dockLayout';
 
 export class WindowManager {
   private overlayWin: BrowserWindow | null = null;
@@ -16,16 +22,28 @@ export class WindowManager {
     this.isQuitting = quitting;
   }
 
-  createOverlayWindow(initialBounds: Rect, initialHistoryBounds?: Rect): BrowserWindow {
+  createOverlayWindow(
+    initialBounds: Rect,
+    initialHistoryBounds?: Rect,
+    historyDockSide: HistoryDockSide = 'top'
+  ): BrowserWindow {
+    const clampedTranslation = this.clampBoundsToNearestDisplay(initialBounds);
     if (initialHistoryBounds) {
-      this.createHistoryWindow(initialHistoryBounds);
+      const display = screen.getDisplayMatching(clampedTranslation);
+      const docked = computeDockedHistoryBounds(
+        clampedTranslation,
+        initialHistoryBounds,
+        historyDockSide,
+        display.workArea
+      );
+      this.createHistoryWindow(docked);
     }
 
     if (this.overlayWin && !this.overlayWin.isDestroyed()) {
       return this.overlayWin;
     }
 
-    const win = this.createProtectedOverlayWindow(initialBounds, 'role=translation');
+    const win = this.createProtectedOverlayWindow(clampedTranslation, 'role=translation');
     win.once('ready-to-show', () => {
       win.setContentProtection(true);
       win.showInactive();
@@ -68,6 +86,26 @@ export class WindowManager {
       win.setBounds(clamped);
     }
     return clamped;
+  }
+
+  syncDockedHistoryBounds(
+    translationBounds: Rect,
+    historySize: { width: number; height: number },
+    dockSide: HistoryDockSide
+  ): Rect {
+    const clampedTranslation = this.clampBoundsToNearestDisplay(translationBounds);
+    const display = screen.getDisplayMatching(clampedTranslation);
+    const docked = computeDockedHistoryBounds(
+      clampedTranslation,
+      historySize,
+      dockSide,
+      display.workArea
+    );
+    const historyWin = this.getHistoryWindow();
+    if (historyWin) {
+      historyWin.setBounds(docked);
+    }
+    return docked;
   }
 
   setOverlayVisible(visible: boolean, historyVisible = false): void {

@@ -4,6 +4,7 @@ import type { AzureTranslator } from '@core/translation/AzureTranslator';
 import { IPC_CHANNELS } from '@shared/ipc/channels';
 import {
   AppConfigUpdateSchema,
+  HistoryDockSideSchema,
   MouseIgnoreSchema,
   OverlaySaveBoundsSchema,
   OverlaySaveZoomSchema,
@@ -38,6 +39,11 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
   ipcMain.handle(IPC_CHANNELS.OVERLAY_SAVE_ZOOM, async (_event, rawPayload: unknown) => {
     const { role, zoom } = OverlaySaveZoomSchema.parse(rawPayload);
     await orchestrator.saveOverlayZoom(role, zoom);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.OVERLAY_SET_HISTORY_DOCK, async (_event, rawSide: unknown) => {
+    const side = HistoryDockSideSchema.parse(rawSide);
+    await orchestrator.setHistoryDockSide(side);
   });
 
   ipcMain.on(IPC_CHANNELS.OVERLAY_SET_MOUSE_IGNORE, (event, rawIgnore: unknown) => {

@@ -683,6 +683,7 @@ export function SettingsApp() {
                   overlayStyle: {
                     bounds: DEFAULT_APP_CONFIG.overlayStyle.bounds,
                     historyBounds: DEFAULT_APP_CONFIG.overlayStyle.historyBounds,
+                    historyDockSide: DEFAULT_APP_CONFIG.overlayStyle.historyDockSide,
                     translationZoom: 1,
                     historyZoom: 1
                   }

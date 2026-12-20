@@ -2,6 +2,7 @@ import type { Rect } from './geometry';
 import type { TranslationSourceTag } from './translation';
 
 export type OverlayRole = 'translation' | 'history';
+export type HistoryDockSide = 'top' | 'bottom' | 'left' | 'right';
 
 export type OverlayStatus =
   | 'Idle'
@@ -31,6 +32,7 @@ export interface OverlayStreamChunk {
 export interface OverlayStyleConfig {
   bounds: Rect;
   historyBounds: Rect;
+  historyDockSide: HistoryDockSide;
   translationZoom: number;
   historyZoom: number;
   fontSize: number;

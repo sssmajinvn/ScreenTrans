@@ -169,7 +169,8 @@ async function bootstrap(): Promise<void> {
 
   const overlayWin = windowManager.createOverlayWindow(
     config.overlayStyle.bounds,
-    config.overlayStyle.historyBounds
+    config.overlayStyle.historyBounds,
+    config.overlayStyle.historyDockSide
   );
   trayManager.init();
   const failedShortcuts = shortcutManager.registerAll(config.shortcuts);

@@ -7,8 +7,21 @@ import {
   type ReactNode,
   type WheelEvent as ReactWheelEvent
 } from 'react';
-import { History, Lock, Move, Pause, Play, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
-import type { OverlayRole, OverlayStatePayload } from '@shared/types/overlay';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  History,
+  Lock,
+  Move,
+  Pause,
+  Play,
+  Trash2,
+  ZoomIn,
+  ZoomOut
+} from 'lucide-react';
+import type { HistoryDockSide, OverlayRole, OverlayStatePayload } from '@shared/types/overlay';
 
 type DragMode = 'move' | 'resize' | null;
 
@@ -33,7 +46,11 @@ export function OverlayApp() {
     winX: 0,
     winY: 0,
     winW: 0,
-    winH: 0
+    winH: 0,
+    transX: 0,
+    transY: 0,
+    transW: 0,
+    transH: 0
   });
 
   useEffect(() => {
@@ -109,7 +126,11 @@ export function OverlayApp() {
       winX: window.screenX,
       winY: window.screenY,
       winW: window.outerWidth,
-      winH: window.outerHeight
+      winH: window.outerHeight,
+      transX: state.style.bounds.x,
+      transY: state.style.bounds.y,
+      transW: state.style.bounds.width,
+      transH: state.style.bounds.height
     };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   };
@@ -120,12 +141,21 @@ export function OverlayApp() {
     const dy = e.screenY - dragStartRef.current.pointerY;
 
     if (dragModeRef.current === 'move') {
-      void window.overlayApi.saveBounds(role, {
-        x: dragStartRef.current.winX + dx,
-        y: dragStartRef.current.winY + dy,
-        width: dragStartRef.current.winW,
-        height: dragStartRef.current.winH
-      });
+      if (role === 'history') {
+        void window.overlayApi.saveBounds('translation', {
+          x: dragStartRef.current.transX + dx,
+          y: dragStartRef.current.transY + dy,
+          width: dragStartRef.current.transW,
+          height: dragStartRef.current.transH
+        });
+      } else {
+        void window.overlayApi.saveBounds('translation', {
+          x: dragStartRef.current.winX + dx,
+          y: dragStartRef.current.winY + dy,
+          width: dragStartRef.current.winW,
+          height: dragStartRef.current.winH
+        });
+      }
     } else if (dragModeRef.current === 'resize') {
       void window.overlayApi.saveBounds(role, {
         x: dragStartRef.current.winX,
@@ -291,6 +321,43 @@ export function OverlayApp() {
                   </button>
                 </>
               )}
+
+              {/* 4 Dock Direction Arrow Buttons immediately left of Clear button */}
+              <div
+                className="flex items-center gap-0.5 rounded bg-white/5 px-1 py-0.5 border border-white/10"
+                title="Chuyển vị trí khung Lịch sử quanh khung Dịch"
+              >
+                {(
+                  [
+                    { side: 'top', label: 'Đặt lên trên khung dịch', Icon: ArrowUp },
+                    { side: 'bottom', label: 'Đặt xuống dưới khung dịch', Icon: ArrowDown },
+                    { side: 'left', label: 'Đặt sang trái khung dịch', Icon: ArrowLeft },
+                    { side: 'right', label: 'Đặt sang phải khung dịch', Icon: ArrowRight }
+                  ] satisfies Array<{
+                    side: HistoryDockSide;
+                    label: string;
+                    Icon: typeof ArrowUp;
+                  }>
+                ).map(({ side, label, Icon }) => {
+                  const active = style.historyDockSide === side;
+                  return (
+                    <button
+                      key={side}
+                      type="button"
+                      onClick={() => void window.overlayApi.setHistoryDockSide(side)}
+                      title={label}
+                      className={`p-0.5 rounded transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-sky-500/35 text-sky-300'
+                          : 'text-white/65 hover:bg-white/15 hover:text-white'
+                      }`}
+                    >
+                      <Icon className="w-3 h-3" />
+                    </button>
+                  );
+                })}
+              </div>
+
               {historyEntries.length > 0 && (
                 <button
                   type="button"

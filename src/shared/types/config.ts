@@ -134,7 +134,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   },
   overlayStyle: {
     bounds: { x: 240, y: 740, width: 780, height: 145 },
-    historyBounds: { x: 240, y: 480, width: 780, height: 245 },
+    historyBounds: { x: 240, y: 495, width: 780, height: 245 },
+    historyDockSide: 'top',
     translationZoom: 1,
     historyZoom: 1,
     fontSize: 18,

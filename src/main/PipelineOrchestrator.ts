@@ -17,6 +17,7 @@ import type {
 } from '@shared/types/config';
 import type { Rect, RegionRect, SelectorCommitPayload } from '@shared/types/geometry';
 import type {
+  HistoryDockSide,
   OverlayRole,
   OverlayStatePayload,
   OverlayStatus,
@@ -241,9 +242,46 @@ export class PipelineOrchestrator {
   }
 
   async saveOverlayBounds(role: OverlayRole, bounds: Rect): Promise<void> {
-    const clamped = this.deps.windowManager.setOverlayBounds(bounds, role);
+    const currentStyle = this.deps.configStore.get().overlayStyle;
+    if (role === 'translation') {
+      const clampedTranslation = this.deps.windowManager.setOverlayBounds(bounds, 'translation');
+      const dockedHistory = this.deps.windowManager.syncDockedHistoryBounds(
+        clampedTranslation,
+        currentStyle.historyBounds,
+        currentStyle.historyDockSide
+      );
+      await this.deps.configStore.update({
+        overlayStyle: {
+          bounds: clampedTranslation,
+          historyBounds: dockedHistory
+        }
+      });
+    } else {
+      const dockedHistory = this.deps.windowManager.syncDockedHistoryBounds(
+        currentStyle.bounds,
+        { width: bounds.width, height: bounds.height },
+        currentStyle.historyDockSide
+      );
+      await this.deps.configStore.update({
+        overlayStyle: { historyBounds: dockedHistory }
+      });
+    }
+    this.emitOverlayState();
+    this.emitSettingsSnapshot();
+  }
+
+  async setHistoryDockSide(side: HistoryDockSide): Promise<void> {
+    const currentStyle = this.deps.configStore.get().overlayStyle;
+    const dockedHistory = this.deps.windowManager.syncDockedHistoryBounds(
+      currentStyle.bounds,
+      currentStyle.historyBounds,
+      side
+    );
     await this.deps.configStore.update({
-      overlayStyle: role === 'history' ? { historyBounds: clamped } : { bounds: clamped }
+      overlayStyle: {
+        historyDockSide: side,
+        historyBounds: dockedHistory
+      }
     });
     this.emitOverlayState();
     this.emitSettingsSnapshot();
@@ -261,13 +299,28 @@ export class PipelineOrchestrator {
 
   async updateConfig(patch: AppConfigUpdate): Promise<SettingsSnapshot> {
     const prev = this.deps.configStore.get();
-    const updated = await this.deps.configStore.update(patch);
+    let updated = await this.deps.configStore.update(patch);
 
-    if (patch.overlayStyle?.bounds) {
-      this.deps.windowManager.setOverlayBounds(updated.overlayStyle.bounds, 'translation');
-    }
-    if (patch.overlayStyle?.historyBounds) {
-      this.deps.windowManager.setOverlayBounds(updated.overlayStyle.historyBounds, 'history');
+    if (
+      patch.overlayStyle?.bounds ||
+      patch.overlayStyle?.historyBounds ||
+      patch.overlayStyle?.historyDockSide
+    ) {
+      const clampedTranslation = this.deps.windowManager.setOverlayBounds(
+        updated.overlayStyle.bounds,
+        'translation'
+      );
+      const dockedHistory = this.deps.windowManager.syncDockedHistoryBounds(
+        clampedTranslation,
+        updated.overlayStyle.historyBounds,
+        updated.overlayStyle.historyDockSide
+      );
+      updated = await this.deps.configStore.update({
+        overlayStyle: {
+          bounds: clampedTranslation,
+          historyBounds: dockedHistory
+        }
+      });
     }
     if (patch.shortcuts && this.deps.onConfigShortcutsChanged) {
       this.failedShortcuts = this.deps.onConfigShortcutsChanged(updated);

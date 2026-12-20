@@ -22,6 +22,7 @@ export const SelectorCommitPayloadSchema = z.object({
 });
 
 export const OverlayRoleSchema = z.enum(['translation', 'history']);
+export const HistoryDockSideSchema = z.enum(['top', 'bottom', 'left', 'right']);
 
 export const OverlaySaveBoundsSchema = z.object({
   role: OverlayRoleSchema,
@@ -36,6 +37,7 @@ export const OverlaySaveZoomSchema = z.object({
 export const OverlayStylePartialSchema = z.object({
   bounds: RectSchema.optional(),
   historyBounds: RectSchema.optional(),
+  historyDockSide: HistoryDockSideSchema.optional(),
   translationZoom: z.number().min(0.6).max(2.0).optional(),
   historyZoom: z.number().min(0.6).max(2.0).optional(),
   fontSize: z.number().int().min(12).max(48).optional(),
@@ -118,6 +120,7 @@ export const AppConfigPersistedSchema = z.object({
   overlayStyle: z.object({
     bounds: RectSchema,
     historyBounds: RectSchema,
+    historyDockSide: HistoryDockSideSchema.default('top'),
     translationZoom: z.number().min(0.6).max(2.0).default(1),
     historyZoom: z.number().min(0.6).max(2.0).default(1),
     fontSize: z.number().int().min(12).max(48),
