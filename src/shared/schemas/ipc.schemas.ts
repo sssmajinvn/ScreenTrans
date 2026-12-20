@@ -21,8 +21,23 @@ export const SelectorCommitPayloadSchema = z.object({
   })
 });
 
+export const OverlayRoleSchema = z.enum(['translation', 'history']);
+
+export const OverlaySaveBoundsSchema = z.object({
+  role: OverlayRoleSchema,
+  bounds: RectSchema
+});
+
+export const OverlaySaveZoomSchema = z.object({
+  role: OverlayRoleSchema,
+  zoom: z.number().min(0.6).max(2.0)
+});
+
 export const OverlayStylePartialSchema = z.object({
   bounds: RectSchema.optional(),
+  historyBounds: RectSchema.optional(),
+  translationZoom: z.number().min(0.6).max(2.0).optional(),
+  historyZoom: z.number().min(0.6).max(2.0).optional(),
   fontSize: z.number().int().min(12).max(48).optional(),
   textColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   bgOpacity: z.number().min(0.1).max(0.95).optional()
@@ -102,6 +117,9 @@ export const AppConfigPersistedSchema = z.object({
   }),
   overlayStyle: z.object({
     bounds: RectSchema,
+    historyBounds: RectSchema,
+    translationZoom: z.number().min(0.6).max(2.0).default(1),
+    historyZoom: z.number().min(0.6).max(2.0).default(1),
     fontSize: z.number().int().min(12).max(48),
     textColor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
     bgOpacity: z.number().min(0.1).max(0.95)

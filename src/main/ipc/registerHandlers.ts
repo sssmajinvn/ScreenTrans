@@ -5,8 +5,9 @@ import { IPC_CHANNELS } from '@shared/ipc/channels';
 import {
   AppConfigUpdateSchema,
   MouseIgnoreSchema,
+  OverlaySaveBoundsSchema,
+  OverlaySaveZoomSchema,
   ProviderIdSchema,
-  RectSchema,
   SaveAzureKeySchema,
   SelectorCommitPayloadSchema
 } from '@shared/schemas/ipc.schemas';
@@ -29,17 +30,22 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
     return orchestrator.getOverlayState();
   });
 
-  ipcMain.handle(IPC_CHANNELS.OVERLAY_SAVE_BOUNDS, async (_event, rawBounds: unknown) => {
-    const bounds = RectSchema.parse(rawBounds);
-    await orchestrator.saveOverlayBounds(bounds);
+  ipcMain.handle(IPC_CHANNELS.OVERLAY_SAVE_BOUNDS, async (_event, rawPayload: unknown) => {
+    const { role, bounds } = OverlaySaveBoundsSchema.parse(rawPayload);
+    await orchestrator.saveOverlayBounds(role, bounds);
   });
 
-  ipcMain.on(IPC_CHANNELS.OVERLAY_SET_MOUSE_IGNORE, (_event, rawIgnore: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.OVERLAY_SAVE_ZOOM, async (_event, rawPayload: unknown) => {
+    const { role, zoom } = OverlaySaveZoomSchema.parse(rawPayload);
+    await orchestrator.saveOverlayZoom(role, zoom);
+  });
+
+  ipcMain.on(IPC_CHANNELS.OVERLAY_SET_MOUSE_IGNORE, (event, rawIgnore: unknown) => {
     const parsed = MouseIgnoreSchema.safeParse(rawIgnore);
     if (!parsed.success) return;
     const state = orchestrator.getOverlayState();
     if (state.isLocked) {
-      windowManager.setOverlayMouseIgnore(parsed.data);
+      windowManager.setOverlayMouseIgnore(parsed.data, event.sender);
     }
   });
 

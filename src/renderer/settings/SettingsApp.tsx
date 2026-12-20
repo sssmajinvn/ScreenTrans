@@ -14,6 +14,7 @@ import {
   Trash2
 } from 'lucide-react';
 import {
+  DEFAULT_APP_CONFIG,
   DEFAULT_LOCAL_GAME_SYSTEM_PROMPT,
   type AppConfigUpdate,
   type LocalLlmConfig,
@@ -625,6 +626,73 @@ export function SettingsApp() {
               }
               className="w-full accent-sky-500"
             />
+          </div>
+        </div>
+
+        {/* Independent Zoom Controls for Translation & History Overlays */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs items-end">
+          <div className="space-y-2">
+            <div className="flex justify-between">
+              <span className="text-slate-300">Thu phóng Overlay Dịch</span>
+              <span className="font-mono text-sky-300">
+                {Math.round(config.overlayStyle.translationZoom * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.6}
+              max={2.0}
+              step={0.1}
+              value={config.overlayStyle.translationZoom}
+              onChange={(e) =>
+                void applyConfig({
+                  overlayStyle: { translationZoom: Number(e.target.value) }
+                })
+              }
+              className="w-full accent-sky-500"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex justify-between">
+              <span className="text-slate-300">Thu phóng Overlay Lịch sử</span>
+              <span className="font-mono text-sky-300">
+                {Math.round(config.overlayStyle.historyZoom * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.6}
+              max={2.0}
+              step={0.1}
+              value={config.overlayStyle.historyZoom}
+              onChange={(e) =>
+                void applyConfig({
+                  overlayStyle: { historyZoom: Number(e.target.value) }
+                })
+              }
+              className="w-full accent-sky-500"
+            />
+          </div>
+
+          <div>
+            <button
+              type="button"
+              onClick={async () => {
+                await applyConfig({
+                  overlayStyle: {
+                    bounds: DEFAULT_APP_CONFIG.overlayStyle.bounds,
+                    historyBounds: DEFAULT_APP_CONFIG.overlayStyle.historyBounds,
+                    translationZoom: 1,
+                    historyZoom: 1
+                  }
+                });
+                flashNotice('Đã đặt lại vị trí và tỷ lệ thu phóng mặc định cho cả 2 khung.');
+              }}
+              className="w-full rounded-lg bg-slate-700 hover:bg-slate-600 px-3 py-1.5 font-medium text-white cursor-pointer"
+            >
+              Đặt lại vị trí &amp; thu phóng mặc định
+            </button>
           </div>
         </div>
 

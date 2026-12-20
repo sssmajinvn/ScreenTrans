@@ -133,7 +133,10 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     toggleOverlayLock: 'Alt+L'
   },
   overlayStyle: {
-    bounds: { x: 240, y: 680, width: 780, height: 220 },
+    bounds: { x: 240, y: 740, width: 780, height: 145 },
+    historyBounds: { x: 240, y: 480, width: 780, height: 245 },
+    translationZoom: 1,
+    historyZoom: 1,
     fontSize: 18,
     textColor: '#FFFFFF',
     bgOpacity: 0.78

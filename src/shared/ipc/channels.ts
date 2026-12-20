@@ -6,6 +6,7 @@ export const IPC_CHANNELS = {
   // Overlay -> Main
   OVERLAY_GET_INITIAL_STATE: 'overlay:get-initial-state',
   OVERLAY_SAVE_BOUNDS: 'overlay:save-bounds',
+  OVERLAY_SAVE_ZOOM: 'overlay:save-zoom',
   OVERLAY_SET_MOUSE_IGNORE: 'overlay:set-mouse-ignore',
   OVERLAY_CLEAR_HISTORY: 'overlay:clear-history',
 

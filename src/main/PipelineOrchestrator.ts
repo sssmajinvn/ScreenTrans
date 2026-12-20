@@ -17,6 +17,7 @@ import type {
 } from '@shared/types/config';
 import type { Rect, RegionRect, SelectorCommitPayload } from '@shared/types/geometry';
 import type {
+  OverlayRole,
   OverlayStatePayload,
   OverlayStatus,
   TranslationEntry
@@ -207,17 +208,19 @@ export class PipelineOrchestrator {
 
   toggleOverlayVisibility(): void {
     this.isOverlayVisible = !this.isOverlayVisible;
-    this.deps.windowManager.setOverlayVisible(this.isOverlayVisible);
+    this.deps.windowManager.setOverlayVisible(this.isOverlayVisible, this.isHistoryVisible);
     this.emitOverlayState();
     this.deps.onStateSummaryChanged?.();
   }
 
   toggleHistoryVisibility(): void {
     this.isHistoryVisible = !this.isHistoryVisible;
+    this.deps.windowManager.setHistoryVisible(this.isOverlayVisible && this.isHistoryVisible);
     if (!this.isHistoryVisible && this.isLocked) {
       this.deps.windowManager.setOverlayMouseIgnore(true);
     }
     this.emitOverlayState();
+    this.deps.onStateSummaryChanged?.();
   }
 
   toggleOverlayLock(): void {
@@ -225,9 +228,10 @@ export class PipelineOrchestrator {
     this.deps.windowManager.setOverlayLocked(this.isLocked);
     if (!this.isOverlayVisible) {
       this.isOverlayVisible = true;
-      this.deps.windowManager.setOverlayVisible(true);
+      this.deps.windowManager.setOverlayVisible(true, this.isHistoryVisible);
     }
     this.emitOverlayState();
+    this.deps.onStateSummaryChanged?.();
   }
 
   clearHistory(): void {
@@ -236,10 +240,20 @@ export class PipelineOrchestrator {
     this.emitOverlayState();
   }
 
-  async saveOverlayBounds(bounds: Rect): Promise<void> {
-    const clamped = this.deps.windowManager.setOverlayBounds(bounds);
+  async saveOverlayBounds(role: OverlayRole, bounds: Rect): Promise<void> {
+    const clamped = this.deps.windowManager.setOverlayBounds(bounds, role);
     await this.deps.configStore.update({
-      overlayStyle: { bounds: clamped }
+      overlayStyle: role === 'history' ? { historyBounds: clamped } : { bounds: clamped }
+    });
+    this.emitOverlayState();
+    this.emitSettingsSnapshot();
+  }
+
+  async saveOverlayZoom(role: OverlayRole, zoom: number): Promise<void> {
+    const rounded = Math.round(Math.max(0.6, Math.min(2.0, zoom)) * 100) / 100;
+    await this.deps.configStore.update({
+      overlayStyle:
+        role === 'history' ? { historyZoom: rounded } : { translationZoom: rounded }
     });
     this.emitOverlayState();
     this.emitSettingsSnapshot();
@@ -250,7 +264,10 @@ export class PipelineOrchestrator {
     const updated = await this.deps.configStore.update(patch);
 
     if (patch.overlayStyle?.bounds) {
-      this.deps.windowManager.setOverlayBounds(updated.overlayStyle.bounds);
+      this.deps.windowManager.setOverlayBounds(updated.overlayStyle.bounds, 'translation');
+    }
+    if (patch.overlayStyle?.historyBounds) {
+      this.deps.windowManager.setOverlayBounds(updated.overlayStyle.historyBounds, 'history');
     }
     if (patch.shortcuts && this.deps.onConfigShortcutsChanged) {
       this.failedShortcuts = this.deps.onConfigShortcutsChanged(updated);

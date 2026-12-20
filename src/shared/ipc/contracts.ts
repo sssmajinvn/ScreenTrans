@@ -8,7 +8,7 @@ import type {
   SelectorCommitPayload,
   SelectorDisplayInit
 } from '../types/geometry';
-import type { OverlayStatePayload, OverlayStreamChunk } from '../types/overlay';
+import type { OverlayRole, OverlayStatePayload, OverlayStreamChunk } from '../types/overlay';
 import type { ProviderId } from '../types/translation';
 
 export type UnsubscribeFn = () => void;
@@ -17,7 +17,8 @@ export interface OverlayBridgeApi {
   getInitialState(): Promise<OverlayStatePayload>;
   onStateChange(listener: (payload: OverlayStatePayload) => void): UnsubscribeFn;
   onStreamChunk(listener: (chunk: OverlayStreamChunk) => void): UnsubscribeFn;
-  saveBounds(bounds: Rect): Promise<void>;
+  saveBounds(role: OverlayRole, bounds: Rect): Promise<void>;
+  saveZoom(role: OverlayRole, zoom: number): Promise<void>;
   setMouseIgnore(ignore: boolean): void;
   clearHistory(): Promise<void>;
 }

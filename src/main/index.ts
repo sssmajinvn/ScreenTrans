@@ -167,7 +167,10 @@ async function bootstrap(): Promise<void> {
     cache
   });
 
-  const overlayWin = windowManager.createOverlayWindow(config.overlayStyle.bounds);
+  const overlayWin = windowManager.createOverlayWindow(
+    config.overlayStyle.bounds,
+    config.overlayStyle.historyBounds
+  );
   trayManager.init();
   const failedShortcuts = shortcutManager.registerAll(config.shortcuts);
   orchestrator.setFailedShortcuts(failedShortcuts);
@@ -178,6 +181,7 @@ async function bootstrap(): Promise<void> {
   await orchestrator.init();
 
   if (process.env['GAMELENS_SMOKE_TEST'] === '1') {
+    const historyWin = windowManager.getHistoryWindow();
     const settingsWin = windowManager.openSettingsWindow();
     const waitReady = (win: Electron.BrowserWindow): Promise<void> =>
       new Promise((resolve) => {
@@ -185,14 +189,22 @@ async function bootstrap(): Promise<void> {
         else win.webContents.once('did-finish-load', () => resolve());
       });
 
-    await Promise.all([waitReady(overlayWin), waitReady(settingsWin)]);
+    await Promise.all([
+      waitReady(overlayWin),
+      ...(historyWin ? [waitReady(historyWin)] : []),
+      waitReady(settingsWin)
+    ]);
     const overlayBridgeType = await overlayWin.webContents.executeJavaScript('typeof window.overlayApi');
+    const historyBridgeType = historyWin
+      ? await historyWin.webContents.executeJavaScript('typeof window.overlayApi')
+      : 'missing';
     const settingsBridgeType = await settingsWin.webContents.executeJavaScript('typeof window.settingsApi');
     const snapshot = orchestrator.getSettingsSnapshot();
     console.log(
       JSON.stringify({
         smoke: true,
         overlayBridgeType,
+        historyBridgeType,
         settingsBridgeType,
         installedOcrLanguages: snapshot.installedOcrLanguages
       })

@@ -1,12 +1,13 @@
-import { BrowserWindow, screen } from 'electron';
+import { BrowserWindow, screen, type WebContents } from 'electron';
 import { join } from 'node:path';
 import { IPC_CHANNELS } from '@shared/ipc/channels';
 import type { SettingsSnapshot } from '@shared/types/config';
 import type { Rect, RegionRect, SelectorDisplayInit } from '@shared/types/geometry';
-import type { OverlayStatePayload, OverlayStreamChunk } from '@shared/types/overlay';
+import type { OverlayRole, OverlayStatePayload, OverlayStreamChunk } from '@shared/types/overlay';
 
 export class WindowManager {
   private overlayWin: BrowserWindow | null = null;
+  private historyWin: BrowserWindow | null = null;
   private settingsWin: BrowserWindow | null = null;
   private selectorWins: BrowserWindow[] = [];
   private isQuitting = false;
@@ -15,45 +16,18 @@ export class WindowManager {
     this.isQuitting = quitting;
   }
 
-  createOverlayWindow(initialBounds: Rect): BrowserWindow {
+  createOverlayWindow(initialBounds: Rect, initialHistoryBounds?: Rect): BrowserWindow {
+    if (initialHistoryBounds) {
+      this.createHistoryWindow(initialHistoryBounds);
+    }
+
     if (this.overlayWin && !this.overlayWin.isDestroyed()) {
       return this.overlayWin;
     }
 
-    const clamped = this.clampBoundsToNearestDisplay(initialBounds);
-
-    const win = new BrowserWindow({
-      x: clamped.x,
-      y: clamped.y,
-      width: clamped.width,
-      height: clamped.height,
-      transparent: true,
-      frame: false,
-      resizable: false,
-      movable: true,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      skipTaskbar: true,
-      hasShadow: false,
-      focusable: false,
-      alwaysOnTop: true,
-      show: false,
-      webPreferences: {
-        preload: join(__dirname, '../preload/overlay.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true
-      }
-    });
-
-    win.setAlwaysOnTop(true, 'screen-saver');
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    win.setIgnoreMouseEvents(true, { forward: true });
-
-    this.hardenWindowNavigation(win);
-    this.loadRendererEntry(win, 'overlay');
+    const win = this.createProtectedOverlayWindow(initialBounds, 'role=translation');
     win.once('ready-to-show', () => {
+      win.setContentProtection(true);
       win.showInactive();
     });
 
@@ -65,23 +39,56 @@ export class WindowManager {
     return win;
   }
 
+  createHistoryWindow(initialBounds: Rect): BrowserWindow {
+    if (this.historyWin && !this.historyWin.isDestroyed()) {
+      return this.historyWin;
+    }
+
+    const win = this.createProtectedOverlayWindow(initialBounds, 'role=history');
+    win.on('closed', () => {
+      this.historyWin = null;
+    });
+
+    this.historyWin = win;
+    return win;
+  }
+
   getOverlayWindow(): BrowserWindow | null {
     return this.overlayWin && !this.overlayWin.isDestroyed() ? this.overlayWin : null;
   }
 
-  setOverlayBounds(bounds: Rect): Rect {
+  getHistoryWindow(): BrowserWindow | null {
+    return this.historyWin && !this.historyWin.isDestroyed() ? this.historyWin : null;
+  }
+
+  setOverlayBounds(bounds: Rect, role: OverlayRole = 'translation'): Rect {
     const clamped = this.clampBoundsToNearestDisplay(bounds);
-    const win = this.getOverlayWindow();
+    const win = role === 'history' ? this.getHistoryWindow() : this.getOverlayWindow();
     if (win) {
       win.setBounds(clamped);
     }
     return clamped;
   }
 
-  setOverlayVisible(visible: boolean): void {
+  setOverlayVisible(visible: boolean, historyVisible = false): void {
     const win = this.getOverlayWindow();
+    if (win) {
+      if (visible) {
+        win.setContentProtection(true);
+        win.setAlwaysOnTop(true, 'screen-saver');
+        win.showInactive();
+      } else {
+        win.hide();
+      }
+    }
+    this.setHistoryVisible(visible && historyVisible);
+  }
+
+  setHistoryVisible(visible: boolean): void {
+    const win = this.getHistoryWindow();
     if (!win) return;
     if (visible) {
+      win.setContentProtection(true);
       win.setAlwaysOnTop(true, 'screen-saver');
       win.showInactive();
     } else {
@@ -90,31 +97,43 @@ export class WindowManager {
   }
 
   setOverlayLocked(locked: boolean): void {
-    const win = this.getOverlayWindow();
-    if (!win) return;
-    if (locked) {
-      win.setIgnoreMouseEvents(true, { forward: true });
-      win.setFocusable(false);
-    } else {
-      win.setIgnoreMouseEvents(false);
-      win.setFocusable(true);
+    const targets = [this.getOverlayWindow(), this.getHistoryWindow()];
+    for (const win of targets) {
+      if (!win) continue;
+      if (locked) {
+        win.setIgnoreMouseEvents(true, { forward: true });
+        win.setFocusable(false);
+      } else {
+        win.setIgnoreMouseEvents(false);
+        win.setFocusable(true);
+      }
     }
   }
 
-  setOverlayMouseIgnore(ignore: boolean): void {
-    const win = this.getOverlayWindow();
-    if (!win) return;
-    if (ignore) {
-      win.setIgnoreMouseEvents(true, { forward: true });
-    } else {
-      win.setIgnoreMouseEvents(false);
+  setOverlayMouseIgnore(ignore: boolean, sender?: WebContents): void {
+    const targets = sender
+      ? [BrowserWindow.fromWebContents(sender)].filter((w): w is BrowserWindow => w !== null)
+      : [this.getOverlayWindow(), this.getHistoryWindow()].filter(
+          (w): w is BrowserWindow => w !== null
+        );
+
+    for (const win of targets) {
+      if (win.isDestroyed()) continue;
+      if (win !== this.getOverlayWindow() && win !== this.getHistoryWindow()) continue;
+      if (ignore) {
+        win.setIgnoreMouseEvents(true, { forward: true });
+      } else {
+        win.setIgnoreMouseEvents(false);
+      }
     }
   }
 
   sendOverlayState(payload: OverlayStatePayload): void {
-    const win = this.getOverlayWindow();
-    if (win && !win.webContents.isLoading()) {
-      win.webContents.send(IPC_CHANNELS.OVERLAY_STATE, payload);
+    const targets = [this.getOverlayWindow(), this.getHistoryWindow()];
+    for (const win of targets) {
+      if (win && !win.webContents.isLoading()) {
+        win.webContents.send(IPC_CHANNELS.OVERLAY_STATE, payload);
+      }
     }
   }
 
@@ -238,7 +257,11 @@ export class WindowManager {
   }
 
   sendSettingsSnapshot(snapshot: SettingsSnapshot): void {
-    if (this.settingsWin && !this.settingsWin.isDestroyed() && !this.settingsWin.webContents.isLoading()) {
+    if (
+      this.settingsWin &&
+      !this.settingsWin.isDestroyed() &&
+      !this.settingsWin.webContents.isLoading()
+    ) {
       this.settingsWin.webContents.send(IPC_CHANNELS.SETTINGS_SNAPSHOT_CHANGED, snapshot);
     }
   }
@@ -250,24 +273,74 @@ export class WindowManager {
       this.settingsWin.destroy();
       this.settingsWin = null;
     }
+    if (this.historyWin && !this.historyWin.isDestroyed()) {
+      this.historyWin.destroy();
+      this.historyWin = null;
+    }
     if (this.overlayWin && !this.overlayWin.isDestroyed()) {
       this.overlayWin.destroy();
       this.overlayWin = null;
     }
   }
 
+  private createProtectedOverlayWindow(initialBounds: Rect, searchQuery: string): BrowserWindow {
+    const clamped = this.clampBoundsToNearestDisplay(initialBounds);
+
+    const win = new BrowserWindow({
+      x: clamped.x,
+      y: clamped.y,
+      width: clamped.width,
+      height: clamped.height,
+      transparent: true,
+      frame: false,
+      resizable: false,
+      movable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      hasShadow: false,
+      focusable: false,
+      alwaysOnTop: true,
+      show: false,
+      webPreferences: {
+        preload: join(__dirname, '../preload/overlay.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true
+      }
+    });
+
+    // Exclude overlay from Windows screen capture / OCR (WDA_EXCLUDEFROMCAPTURE)
+    win.setContentProtection(true);
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.setIgnoreMouseEvents(true, { forward: true });
+
+    this.hardenWindowNavigation(win);
+    this.loadRendererEntry(win, 'overlay', searchQuery);
+
+    return win;
+  }
+
   private clampBoundsToNearestDisplay(bounds: Rect): Rect {
     const display = screen.getDisplayMatching({
       x: Math.round(bounds.x),
       y: Math.round(bounds.y),
-      width: Math.max(240, Math.round(bounds.width)),
-      height: Math.max(96, Math.round(bounds.height))
+      width: Math.max(220, Math.round(bounds.width)),
+      height: Math.max(80, Math.round(bounds.height))
     });
     const workArea = display.workArea;
-    const width = Math.min(Math.max(260, Math.round(bounds.width)), workArea.width);
-    const height = Math.min(Math.max(100, Math.round(bounds.height)), workArea.height);
-    const x = Math.max(workArea.x, Math.min(Math.round(bounds.x), workArea.x + workArea.width - width));
-    const y = Math.max(workArea.y, Math.min(Math.round(bounds.y), workArea.y + workArea.height - height));
+    const width = Math.min(Math.max(220, Math.round(bounds.width)), workArea.width);
+    const height = Math.min(Math.max(80, Math.round(bounds.height)), workArea.height);
+    const x = Math.max(
+      workArea.x,
+      Math.min(Math.round(bounds.x), workArea.x + workArea.width - width)
+    );
+    const y = Math.max(
+      workArea.y,
+      Math.min(Math.round(bounds.y), workArea.y + workArea.height - height)
+    );
     return { x, y, width, height };
   }
 
@@ -285,12 +358,20 @@ export class WindowManager {
     });
   }
 
-  private loadRendererEntry(win: BrowserWindow, entry: 'overlay' | 'selector' | 'settings'): void {
+  private loadRendererEntry(
+    win: BrowserWindow,
+    entry: 'overlay' | 'selector' | 'settings',
+    search?: string
+  ): void {
     const devUrl = process.env['ELECTRON_RENDERER_URL'];
     if (devUrl) {
-      void win.loadURL(`${devUrl}/${entry}/index.html`);
+      const suffix = search ? `?${search}` : '';
+      void win.loadURL(`${devUrl}/${entry}/index.html${suffix}`);
     } else {
-      void win.loadFile(join(__dirname, `../renderer/${entry}/index.html`));
+      void win.loadFile(
+        join(__dirname, `../renderer/${entry}/index.html`),
+        search ? { search } : undefined
+      );
     }
   }
 }
